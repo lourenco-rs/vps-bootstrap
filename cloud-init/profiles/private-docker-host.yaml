@@ -1,0 +1,143 @@
+#cloud-config
+
+# Necessário porque o cloud-init cria grupos antes dos usuários.
+# Assim, o usuário ops pode nascer já associado ao grupo docker.
+groups:
+  - docker
+
+users:
+  - name: ops
+    groups: [sudo, docker]
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    shell: /bin/bash
+    lock_passwd: true
+    ssh_authorized_keys:
+      - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIN6sMlgKpmAe8Nj0wG/Z6klA5IgL98ifVaXHY15vRynj lourenco.rs@gmail.com
+
+disable_root: true
+ssh_pwauth: false
+
+package_update: true
+package_upgrade: true
+
+# Pacotes fornecidos pelo repositório do Ubuntu.
+packages:
+  - ca-certificates
+  - curl
+  - fail2ban
+  - ufw
+
+write_files:
+  - path: /etc/ssh/sshd_config.d/99-ops-hardening.conf
+    owner: root:root
+    permissions: "0644"
+    content: |
+      Port 2222
+      PermitRootLogin no
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      PubkeyAuthentication yes
+      X11Forwarding no
+      AllowAgentForwarding no
+      AllowTcpForwarding local
+      AllowUsers ops
+
+  - path: /etc/fail2ban/jail.d/sshd.local
+    owner: root:root
+    permissions: "0644"
+    content: |
+      [DEFAULT]
+      banaction = ufw
+      bantime = 1h
+      findtime = 10m
+      maxretry = 5
+
+      [sshd]
+      enabled = true
+      backend = systemd
+      port = 2222
+
+  - path: /usr/local/sbin/install-docker-official.sh
+    owner: root:root
+    permissions: "0755"
+    content: |
+      #!/usr/bin/env bash
+      set -Eeuo pipefail
+      export DEBIAN_FRONTEND=noninteractive
+
+      apt-get remove -y \
+        docker.io \
+        docker-compose \
+        docker-compose-v2 \
+        docker-doc \
+        podman-docker \
+        containerd \
+        runc || true
+
+      install -m 0755 -d /etc/apt/keyrings
+
+      curl -fsSL https://download.docker.com/linux/ubuntu/gpg \
+        -o /etc/apt/keyrings/docker.asc
+      chmod a+r /etc/apt/keyrings/docker.asc
+
+      . /etc/os-release
+
+      cat > /etc/apt/sources.list.d/docker.sources <<EOF
+      Types: deb
+      URIs: https://download.docker.com/linux/ubuntu
+      Suites: ${UBUNTU_CODENAME:-$VERSION_CODENAME}
+      Components: stable
+      Architectures: $(dpkg --print-architecture)
+      Signed-By: /etc/apt/keyrings/docker.asc
+      EOF
+
+      apt-get update
+
+      apt-get install -y \
+        docker-ce \
+        docker-ce-cli \
+        containerd.io \
+        docker-buildx-plugin \
+        docker-compose-plugin
+
+      systemctl enable --now docker
+
+  - path: /srv/portainer/compose.yaml
+    owner: root:root
+    permissions: "0644"
+    content: |
+      services:
+        portainer:
+          image: portainer/portainer-ce:lts
+          container_name: portainer
+          restart: unless-stopped
+          ports:
+            - "127.0.0.1:9443:9443"
+          volumes:
+            - /var/run/docker.sock:/var/run/docker.sock
+            - portainer_data:/data
+
+      volumes:
+        portainer_data:
+          name: portainer_data
+
+runcmd:
+  # Mantém a porta 22 temporariamente aberta até validar e aplicar o SSH em 2222.
+  - ufw default deny incoming
+  - ufw default allow outgoing
+  - ufw allow 22/tcp
+  - ufw allow 2222/tcp
+  - ufw --force enable
+
+  - systemctl enable --now fail2ban
+  - /usr/local/sbin/install-docker-official.sh
+
+  # Valida a configuração antes de recarregar o serviço SSH.
+  - sshd -t
+  - systemctl reload ssh
+
+  # Após o SSH estar em 2222, fecha a porta antiga.
+  - ufw --force delete allow 22/tcp
+
+  # Cria o volume nomeado automaticamente, baixa a imagem e inicia o Portainer.
+  - docker compose -f /srv/portainer/compose.yaml up -d
